@@ -1,4 +1,4 @@
-# DungeonVeil
+# Map thing
 
 A quick, free dynamic map for in-person tabletop games. Load a battle map, draw walls and doors, drop in tokens, and project a players' view where each token only sees what's in its line of sight.
 
@@ -18,3 +18,5 @@ Maps save automatically in your own browser, and the images you load never leave
 ## License
 
 MIT. See `LICENSE`.
+
+Note, yes this is all Claude AI.  It was just a quick thing I threw together for d&d.  So if you hate that, please feel free to use another tool.  This is 100% AI slop.
