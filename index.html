@@ -87,12 +87,14 @@ label.ck input{accent-color:var(--mode);width:16px;height:16px}
   <div id="bar"></div>
   <div id="stage">
     <canvas id="cv"></canvas>
-    <div id="empty"><div class="card"><h2>Start with a map</h2><p>Drop a battle map image anywhere on this window, or pick one from your computer.</p><button class="btn primary" data-act="load">Load map image</button></div></div>
+    <div id="empty"><div class="card"><h2>Start with a map</h2><p>Drop a battle map anywhere on this window, or pick one from your computer. Images, animated GIFs and videos all work.</p><button class="btn primary" data-act="load">Load map</button></div></div>
     <div id="drop">Drop to load</div>
   </div>
 </div>
-<input type="file" id="fImg" accept="image/*" hidden>
-<input type="file" id="fMap" accept=".json,application/json,image/*" hidden>
+<input type="file" id="fImg" accept="image/*,video/*" hidden>
+<input type="file" id="fBd" accept="image/*,video/*" multiple hidden>
+<input type="file" id="fBdR" accept="image/*,video/*" hidden>
+<input type="file" id="fMap" accept=".json,application/json,image/*,video/*" hidden>
 <div id="toast"></div>
 
 <script>
@@ -107,17 +109,182 @@ const COLORS = ['#ffb347', '#4fd1c5', '#ff6b6b', '#9f8cff', '#5aa9ff', '#7bd88f'
 const FT = 5; // feet per square
 
 function blankMap() {
-  return { v: 2, title: 'Untitled map', image: null, w: 1920, h: 1080, rot: 0, grid: 70, offX: 0, offY: 0, showGrid: true, walls: [], tokens: [] };
+  return { v: 3, title: 'Untitled map', main: null, backdrops: [], w: 1920, h: 1080, rot: 0, grid: 70, offX: 0, offY: 0, showGrid: true, walls: [], tokens: [] };
 }
 
 let map = blankMap();
-let img = null;
+
+// ---------- media: still images, animated GIF/WebP/PNG, and video ----------
+const mediaStore = new Map(); // id -> { blob, kind: 'image'|'anim'|'video', el|frame, w, h }
+const mediaDirty = new Set();
+const frameMs = f => { const d = (f.duration || 0) / 1000; return d > 10 ? d : 100; }; // browsers treat 0–10ms GIF delays as 100ms
+async function loadMedia(id, blob) {
+  const type = blob.type || '';
+  const m = { id, blob, kind: 'image', w: 0, h: 0, ver: 0 };
+  if (type.startsWith('video/')) {
+    const v = document.createElement('video');
+    v.muted = true; v.loop = true; v.playsInline = true; v.preload = 'auto';
+    v.src = URL.createObjectURL(blob);
+    await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('video')); });
+    Object.assign(m, { kind: 'video', el: v, w: v.videoWidth, h: v.videoHeight });
+    v.play().catch(() => {});
+  } else {
+    if ('ImageDecoder' in window && /gif|webp|png|avif/.test(type)) {
+      try {
+        const dec = new ImageDecoder({ data: await blob.arrayBuffer(), type });
+        await dec.tracks.ready;
+        const tr = dec.tracks.selectedTrack;
+        if (tr && tr.animated) {
+          await dec.completed.catch(() => {});
+          const r = await dec.decode({ frameIndex: 0 });
+          Object.assign(m, { kind: 'anim', dec, frame: r.image, idx: 0, count: Math.max(1, tr.frameCount), w: r.image.displayWidth, h: r.image.displayHeight, nextAt: performance.now() + frameMs(r.image) });
+        } else dec.close();
+      } catch (e) {}
+    }
+    if (m.kind === 'image') {
+      const im = new Image(); im.src = URL.createObjectURL(blob); await im.decode();
+      Object.assign(m, { el: im, w: im.naturalWidth, h: im.naturalHeight });
+    }
+  }
+  if (!m.w || !m.h) throw new Error('empty media');
+  mediaStore.set(id, m);
+  return m;
+}
+function disposeMedia(m) {
+  try {
+    if (m.kind === 'video') { m.el.pause(); URL.revokeObjectURL(m.el.src); }
+    if (m.kind === 'anim') { m.frame && m.frame.close(); m.dec.close(); }
+    if (m.kind === 'image') URL.revokeObjectURL(m.el.src);
+  } catch (e) {}
+}
+function srcOf(m) {
+  if (!m) return null;
+  if (m.kind === 'anim') return m.frame;
+  if (m.kind === 'video') return m.el.readyState >= 2 ? m.el : null;
+  return m.el;
+}
+const isAnimated = m => !!m && (m.kind === 'anim' || m.kind === 'video');
+const usedMediaIds = () => new Set([map.main, ...map.backdrops.map(b => b.media)].filter(Boolean));
+const anyAnimated = () => [...usedMediaIds()].some(id => isAnimated(mediaStore.get(id)));
+function tickMedia(m, paused, now) {
+  if (m.kind === 'video') {
+    if (paused && !m.el.paused) m.el.pause(); else if (!paused && m.el.paused) m.el.play().catch(() => {});
+    return !paused;
+  }
+  if (m.kind !== 'anim' || paused) return false;
+  if (!m.busy && now >= m.nextAt) {
+    m.busy = true; const ni = (m.idx + 1) % m.count;
+    m.dec.decode({ frameIndex: ni }).then(r => {
+      m.frame.close(); m.frame = r.image; m.idx = ni; m.ver++;
+      m.nextAt = performance.now() + frameMs(r.image); m.busy = false;
+    }).catch(() => { m.busy = false; m.idx = ni; });
+  }
+  return true;
+}
+// Advances every animation; returns true while something is moving so drawing keeps going.
+function animTick() {
+  const now = performance.now(), used = usedMediaIds(); let any = false;
+  const main = mediaStore.get(map.main);
+  if (main) any = tickMedia(main, S.animPaused, now) || any;
+  for (const b of map.backdrops) { const m = mediaStore.get(b.media); if (m) any = tickMedia(m, S.animPaused || b.paused, now) || any; }
+  for (const [id, m] of mediaStore) if (!used.has(id) && m.kind === 'video' && !m.el.paused) m.el.pause();
+  return any;
+}
+
+// ---------- eraser mask (hard-edged; the original map image is never changed) ----------
+const maskC = document.createElement('canvas'), compC = document.createElement('canvas');
+let maskUsed = false, maskVer = 0, maskDirty = false, compKey = '', brushLast = null;
+const maskScale = () => Math.min(1, 2048 / Math.max(map.w, map.h));
+function ensureMask() {
+  const ms = maskScale(), W = Math.ceil(map.w * ms), H = Math.ceil(map.h * ms);
+  if (maskC.width !== W || maskC.height !== H) { maskC.width = W; maskC.height = H; maskUsed = false; maskVer++; maskDirty = true; }
+}
+function clearMask() { maskC.width = maskC.width; maskUsed = false; maskVer++; maskDirty = true; }
+function mainSource() {
+  const m = mediaStore.get(map.main), src = srcOf(m);
+  if (!src) return null;
+  if (!maskUsed) return src;
+  const key = maskVer + ':' + (m.kind === 'video' ? m.el.currentTime : m.ver);
+  if (key !== compKey) {
+    compKey = key;
+    const cs = Math.min(1, 4096 / Math.max(map.w, map.h)), W = Math.ceil(map.w * cs), H = Math.ceil(map.h * cs);
+    if (compC.width !== W || compC.height !== H) { compC.width = W; compC.height = H; }
+    const x = compC.getContext('2d');
+    x.globalCompositeOperation = 'copy'; x.drawImage(src, 0, 0, W, H);
+    x.globalCompositeOperation = 'destination-out'; x.drawImage(maskC, 0, 0, W, H);
+    x.globalCompositeOperation = 'source-over';
+  }
+  return compC;
+}
+function brushAt(p) {
+  const ms = maskScale(), x = maskC.getContext('2d'), r = S.brush * map.grid / 2;
+  x.setTransform(ms, 0, 0, ms, 0, 0);
+  x.globalCompositeOperation = tools.map === 'erase' ? 'source-over' : 'destination-out';
+  x.fillStyle = x.strokeStyle = '#fff'; x.lineCap = 'round'; x.lineWidth = r * 2;
+  x.beginPath();
+  if (brushLast) { x.moveTo(brushLast.x, brushLast.y); x.lineTo(p.x, p.y); x.stroke(); }
+  else { x.arc(p.x, p.y, r, 0, Math.PI * 2); x.fill(); }
+  x.globalCompositeOperation = 'source-over';
+  brushLast = p; maskUsed = true; maskVer++; maskDirty = true; requestRender();
+}
+
+// ---------- backdrops ----------
+let selBd = null, bdDrag = null;
+const selBackdrop = () => map.backdrops.find(b => b.id === selBd);
+function bdAt(p) {
+  for (let i = map.backdrops.length - 1; i >= 0; i--) {
+    const b = map.backdrops[i];
+    if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) return b;
+  }
+  return null;
+}
+function handleAt(b, p, v) {
+  const tol = 14 / v.s;
+  for (const [h, x, y] of [['nw', b.x, b.y], ['ne', b.x + b.w, b.y], ['sw', b.x, b.y + b.h], ['se', b.x + b.w, b.y + b.h]])
+    if (Math.abs(p.x - x) < tol && Math.abs(p.y - y) < tol) return h;
+  return null;
+}
+function moveBackdrop(p, e) {
+  const d = bdDrag, s = d.start, b = d.b, dx = p.x - d.p0.x, dy = p.y - d.p0.y;
+  if (!d.h) { b.x = s.x + dx; b.y = s.y + dy; }
+  else {
+    const W = d.h.includes('w'), N = d.h.includes('n');
+    const ax = W ? s.x + s.w : s.x, ay = N ? s.y + s.h : s.y;          // the corner that stays put
+    const cx = (W ? s.x : s.x + s.w) + dx, cy = (N ? s.y : s.y + s.h) + dy; // the corner being dragged
+    let w = Math.abs(cx - ax), h = Math.abs(cy - ay);
+    if (e && e.shiftKey) { const k = Math.max(w / s.w, h / s.h); w = s.w * k; h = s.h * k; }
+    const min = map.grid * 0.25; w = Math.max(min, w); h = Math.max(min, h);
+    b.x = cx < ax ? ax - w : ax; b.y = cy < ay ? ay - h : ay; b.w = w; b.h = h;
+  }
+  d.moved = true; requestRender(); scheduleSave();
+}
+function drawBackdrop(c, b) {
+  const m = mediaStore.get(b.media), src = srcOf(m);
+  if (!src) return;
+  c.save(); c.beginPath(); c.rect(b.x, b.y, b.w, b.h); c.clip();
+  try {
+    if (b.fill === 'tile') {
+      const tw = Math.max(4, b.tile * map.grid), th = tw * m.h / m.w, pat = c.createPattern(src, 'repeat');
+      if (pat) { pat.setTransform({ a: tw / m.w, b: 0, c: 0, d: th / m.h, e: b.x, f: b.y }); c.fillStyle = pat; c.fillRect(b.x, b.y, b.w, b.h); }
+    } else c.drawImage(src, b.x, b.y, b.w, b.h);
+  } catch (e) {}
+  c.restore();
+}
+function drawLayers(c, v, proj) {
+  const main = mainSource();
+  if (!proj && !main && !map.backdrops.length) { c.fillStyle = '#262a33'; c.fillRect(0, 0, map.w, map.h); }
+  for (const b of map.backdrops) drawBackdrop(c, b);
+  if (main) {
+    if (!proj && mode === 'map' && tools.map === 'arrange') c.globalAlpha = 0.3; // peek at backdrops while arranging
+    c.drawImage(main, 0, 0, map.w, map.h); c.globalAlpha = 1;
+  }
+}
 let mode = 'map';
-const tools = { walls: 'wall', tokens: 'add' };
+const tools = { map: 'pan', walls: 'wall', tokens: 'add' };
 let selId = null;
 let chain = null;          // wall/door being drawn: {pts:[...]}
 let hoverP = null;
-const S = Object.assign({ snapGrid: false, preview: true, explored: true, projTouch: true, collide: true, gridProj: false },
+const S = Object.assign({ snapGrid: false, preview: true, explored: true, projTouch: true, collide: true, gridProj: false, brush: 1, animPaused: false },
   (() => { try { return JSON.parse(localStorage.getItem('dv-settings')) || {}; } catch (e) { return {}; } })());
 if (!S.v2) { S.explored = false; S.v2 = true; }
 const saveSettings = () => { try { localStorage.setItem('dv-settings', JSON.stringify(S)); } catch (e) {} };
@@ -125,11 +292,24 @@ saveSettings();
 
 // ---------- history ----------
 let undoS = [], redoS = [];
-const snap = () => JSON.stringify({ walls: map.walls, tokens: map.tokens });
-function checkpoint() { undoS.push(snap()); if (undoS.length > 150) undoS.shift(); redoS = []; updUndo(); }
-function restore(s) { const o = JSON.parse(s); map.walls = o.walls; map.tokens = o.tokens; if (!map.tokens.find(t => t.id === selId)) selId = null; changed('walls'); buildBar(); }
-function doUndo() { if (!undoS.length) return; redoS.push(snap()); restore(undoS.pop()); updUndo(); }
-function doRedo() { if (!redoS.length) return; undoS.push(snap()); restore(redoS.pop()); updUndo(); }
+const snap = () => JSON.stringify({ walls: map.walls, tokens: map.tokens, backdrops: map.backdrops });
+const grabMask = () => ({ used: maskUsed, blob: new Promise(r => maskC.toBlob(r)) }); // toBlob copies the pixels right away
+function checkpoint(withMask) { undoS.push({ s: snap(), mask: withMask ? grabMask() : null }); if (undoS.length > 150) undoS.shift(); redoS = []; updUndo(); }
+async function putMask(mk) {
+  const b = await mk.blob, x = maskC.getContext('2d');
+  x.setTransform(1, 0, 0, 1, 0, 0); x.clearRect(0, 0, maskC.width, maskC.height);
+  if (b && mk.used) { const bm = await createImageBitmap(b); x.drawImage(bm, 0, 0, maskC.width, maskC.height); }
+  maskUsed = mk.used; maskVer++; maskDirty = true; requestRender(); scheduleSave();
+}
+function restore(e) {
+  const o = JSON.parse(e.s); map.walls = o.walls; map.tokens = o.tokens; map.backdrops = o.backdrops || [];
+  if (!map.tokens.find(t => t.id === selId)) selId = null;
+  if (!selBackdrop()) selBd = null;
+  if (e.mask) putMask(e.mask);
+  changed('walls'); buildBar();
+}
+function doUndo() { if (!undoS.length) return; const e = undoS.pop(); redoS.push({ s: snap(), mask: e.mask ? grabMask() : null }); restore(e); updUndo(); }
+function doRedo() { if (!redoS.length) return; const e = redoS.pop(); undoS.push({ s: snap(), mask: e.mask ? grabMask() : null }); restore(e); updUndo(); }
 function updUndo() { $('#undo').disabled = !undoS.length; $('#redo').disabled = !redoS.length; }
 
 // ---------- vision engine (carried over from the Base44 version) ----------
@@ -429,6 +609,19 @@ function finishChain() { chain = null; requestRender(); buildBar(); }
 
 bindInput(view, window, {
   down(p, e) {
+    if (mode === 'map') {
+      const tm = tools.map;
+      if (tm === 'erase' || tm === 'restore') { checkpoint(true); brushLast = null; brushAt(p); return true; }
+      if (tm === 'arrange') {
+        const cur = selBackdrop(), h = cur && handleAt(cur, p, view), b = h ? cur : bdAt(p);
+        if (!b) { if (selBd) { selBd = null; buildBar(); requestRender(); } return false; }
+        if (selBd !== b.id) { selBd = b.id; buildBar(); }
+        checkpoint();
+        bdDrag = { b, h, start: { x: b.x, y: b.y, w: b.w, h: b.h }, p0: p, moved: false };
+        requestRender(); return true;
+      }
+      return false;
+    }
     if (mode === 'walls') {
       const t = tools.walls;
       if (t === 'erase') { checkpoint(); eraseAt(p, true); return true; }
@@ -464,13 +657,23 @@ bindInput(view, window, {
     }
     return false;
   },
-  move(p) {
+  move(p, e) {
+    if (mode === 'map' && (tools.map === 'erase' || tools.map === 'restore')) { hoverP = p; brushAt(p); return; }
+    if (bdDrag) { moveBackdrop(p, e); return; }
     if (mode === 'walls' && tools.walls === 'erase') { eraseAt(p, false); return; }
     if (drag) moveTokenDrag(p, false);
   },
-  up() { endTokenDrag(); },
-  cancel() { endTokenDrag(); },
+  up() { endMainDrag(); },
+  cancel() { endMainDrag(); },
   hover(p, e) {
+    if (mode === 'map') {
+      if (tools.map === 'erase' || tools.map === 'restore') { hoverP = p; requestRender(); }
+      if (tools.map === 'arrange') {
+        const cur = selBackdrop(), hh = cur && handleAt(cur, p, view);
+        cv.style.cursor = hh ? (hh === 'nw' || hh === 'se' ? 'nwse-resize' : 'nesw-resize') : bdAt(p) ? 'move' : 'default';
+        return;
+      }
+    }
     if (mode === 'walls') {
       const last = chain && chain.pts[chain.pts.length - 1];
       hoverP = tools.walls === 'erase' ? p : snapPt(p, view, e, last);
@@ -483,6 +686,11 @@ bindInput(view, window, {
   leave() { hoverP = null; requestRender(); },
   right() { if (chain) finishChain(); },
 });
+function endMainDrag() {
+  endTokenDrag();
+  if (bdDrag) { if (!bdDrag.moved) { undoS.pop(); updUndo(); } bdDrag = null; }
+  if (brushLast) { brushLast = null; scheduleSave(); }
+}
 function eraseAt(p, first) {
   const tol = 10 / view.s, before = map.walls.length;
   map.walls = map.walls.filter(w => nearSeg(p, w).d > tol);
@@ -490,7 +698,7 @@ function eraseAt(p, first) {
   else if (first) { undoS.pop(); updUndo(); }
 }
 function cursorFor() {
-  if (mode === 'map') return 'grab';
+  if (mode === 'map') return tools.map === 'pan' ? 'grab' : tools.map === 'arrange' ? 'default' : 'crosshair';
   if (mode === 'walls') return tools.walls === 'erase' ? 'cell' : 'crosshair';
   if (mode === 'tokens') return tools.tokens === 'add' ? 'copy' : 'default';
   return 'default';
@@ -516,10 +724,6 @@ function drawGrid(c, v, alpha) {
   for (let x = map.offX % g; x <= map.w; x += g) { c.moveTo(x, 0); c.lineTo(x, map.h); }
   for (let y = map.offY % g; y <= map.h; y += g) { c.moveTo(0, y); c.lineTo(map.w, y); }
   c.stroke(); c.restore();
-}
-function drawMapBase(c, v, proj) {
-  if (img) c.drawImage(img, 0, 0, map.w, map.h);
-  else if (!proj) { c.fillStyle = '#262a33'; c.fillRect(0, 0, map.w, map.h); }
 }
 function drawToken(c, v, t, sel, showLabel) {
   const r = t.size * map.grid / 2;
@@ -559,8 +763,9 @@ function drawMain() {
   const v = view, c = v.ctx;
   updateFog();
   c.setTransform(v.dpr, 0, 0, v.dpr, 0, 0); c.fillStyle = '#101216'; c.fillRect(0, 0, v.W, v.H);
+  const animating = animTick();
   worldTx(v);
-  drawMapBase(c, v, false);
+  drawLayers(c, v, false);
   if (map.showGrid) drawGrid(c, v, mode === 'map' ? 0.35 : 0.18);
   const showFog = visionTokens().length && (mode === 'play' || (S.preview && (mode === 'walls' || mode === 'tokens')));
   if (showFog) { c.globalAlpha = mode === 'play' ? 0.6 : 0.5; c.drawImage(fogC, 0, 0, map.w, map.h); c.globalAlpha = 1; }
@@ -586,7 +791,26 @@ function drawMain() {
       c.restore();
     }
   }
-  $('#empty').style.display = !img && mode === 'map' ? 'flex' : 'none';
+  if (mode === 'map') {
+    if (tools.map === 'arrange') {
+      c.save(); c.lineWidth = 1.5 / v.s; c.setLineDash([6 / v.s, 5 / v.s]); c.strokeStyle = 'rgba(255,255,255,.55)';
+      for (const b of map.backdrops) c.strokeRect(b.x, b.y, b.w, b.h);
+      const b = selBackdrop();
+      if (b) {
+        c.setLineDash([]); c.strokeStyle = '#5aa9ff'; c.lineWidth = 2.5 / v.s; c.strokeRect(b.x, b.y, b.w, b.h);
+        const hs = 12 / v.s; c.fillStyle = '#fff'; c.lineWidth = 2 / v.s;
+        for (const [x, y] of [[b.x, b.y], [b.x + b.w, b.y], [b.x, b.y + b.h], [b.x + b.w, b.y + b.h]]) { c.fillRect(x - hs / 2, y - hs / 2, hs, hs); c.strokeRect(x - hs / 2, y - hs / 2, hs, hs); }
+      }
+      c.restore();
+    }
+    if ((tools.map === 'erase' || tools.map === 'restore') && hoverP) {
+      const r = S.brush * map.grid / 2;
+      c.save(); c.lineWidth = 3 / v.s; c.strokeStyle = 'rgba(0,0,0,.6)'; c.beginPath(); c.arc(hoverP.x, hoverP.y, r, 0, 7); c.stroke();
+      c.lineWidth = 1.5 / v.s; c.strokeStyle = tools.map === 'erase' ? '#fff' : '#5aa9ff'; c.stroke(); c.restore();
+    }
+  }
+  $('#empty').style.display = !map.main && !map.backdrops.length && mode === 'map' ? 'flex' : 'none';
+  if (animating) requestRender();
 }
 
 // ---------- projector window ----------
@@ -598,7 +822,8 @@ function drawProj() {
   updateFog();
   c.setTransform(v.dpr, 0, 0, v.dpr, 0, 0); c.fillStyle = '#000'; c.fillRect(0, 0, v.W, v.H);
   worldTx(v);
-  drawMapBase(c, v, true);
+  const animating = animTick();
+  drawLayers(c, v, true);
   if (S.gridProj) drawGrid(c, v, 0.18);
   for (const w of map.walls) if (w.door && doorVisible(w)) drawDoor(c, v, w, false);
   for (const t of map.tokens) if (!t.vision && isVisible(t.x, t.y)) drawToken(c, v, t, false, false);
@@ -610,6 +835,7 @@ function drawProj() {
     c.setTransform(v.dpr, 0, 0, v.dpr, 0, 0); c.fillStyle = '#555'; c.font = '16px Inter,system-ui,sans-serif'; c.textAlign = 'center';
     c.fillText('Waiting for a token with vision…', v.W / 2, v.H / 2);
   }
+  if (animating) requestRender();
 }
 const PROJ_CSS = `
   .pj{position:fixed;inset:0;background:#000;overflow:hidden;font:14px Inter,system-ui,sans-serif;z-index:50}
@@ -706,6 +932,10 @@ const ck = (k, label, on) => `<label class="ck"><input type="checkbox" data-k="$
 const segBtns = (list, cur) => `<div class="seg">${list.map(([id, label, key]) => `<button data-tool="${id}" class="${cur === id ? 'on' : ''}">${label}<kbd>${key}</kbd></button>`).join('')}</div>`;
 const HINTS = {
   map: 'Line the grid up with your map so distances and snapping match. Rotate to face the map toward your table.',
+  arrange: '<b>Click</b> a backdrop to select it. Drag to move it, drag a corner to resize (hold Shift to keep its shape). Your map fades while you arrange.',
+  arrangeEmpty: 'Backdrops sit <b>under</b> your map and show through its transparent or erased parts. Click <b>+ Backdrop</b> to add an image, GIF or video.',
+  merase: '<b>Drag</b> over the map to erase it and let the backdrop underneath show through.',
+  mrestore: '<b>Drag</b> to paint the map back over erased areas.',
   wall: '<b>Click</b> to start a wall and keep clicking to chain it. <b>Double-click</b>, right-click or Esc to stop. Hold Shift for straight lines.',
   door: '<b>Click twice</b> along a wall to place a door. It snaps onto the wall and cuts a gap when opened in Play.',
   erase: '<b>Click or drag</b> over walls and doors to delete them.',
@@ -718,7 +948,22 @@ function buildBar() {
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.mode === mode));
   let h = '';
   if (mode === 'map') {
-    h = `<div class="grp"><button class="btn primary" data-act="load">Load image</button><button class="btn" data-act="fit">Fit to screen</button></div><span class="sep"></span>
+    const tm = tools.map, b = tm === 'arrange' && selBackdrop();
+    h = `${segBtns([['pan', 'Pan', 'H'], ['arrange', 'Backdrops', 'B'], ['erase', 'Erase', 'E'], ['restore', 'Restore', 'R']], tm)}
+      <div class="grp"><button class="btn${map.main ? '' : ' primary'}" data-act="load">${map.main ? 'Replace map' : 'Load map'}</button><button class="btn" data-act="addbd">+ Backdrop</button>${anyAnimated() ? `<button class="btn" data-act="anim">${S.animPaused ? '▶ Play animations' : '❚❚ Pause animations'}</button>` : ''}</div><span class="sep"></span>`;
+    if (tm === 'arrange') {
+      if (b) {
+        h += `<div class="grp"><div class="seg"><button data-act="fill-stretch" class="${b.fill !== 'tile' ? 'on' : ''}">Stretch</button><button data-act="fill-tile" class="${b.fill === 'tile' ? 'on' : ''}">Tile</button></div>
+          ${b.fill === 'tile' ? `<span class="fld">Tile size <input type="range" min="0.5" max="20" step="0.5" data-k="btile" value="${Math.min(b.tile, 20)}"><span class="num"><input type="number" min="0.25" max="500" step="0.5" data-k="btilen" value="${b.tile}" aria-label="Tile size in squares">sq</span></span>` : ''}
+          <button class="btn" data-act="bdfit">Fill map</button><button class="btn" data-act="bdup">↑ Forward</button><button class="btn" data-act="bddown">↓ Back</button>
+          ${isAnimated(mediaStore.get(b.media)) ? `<button class="btn" data-act="bdpause">${b.paused ? '▶ Play' : '❚❚ Pause'}</button>` : ''}
+          <button class="btn" data-act="bdreplace">Replace…</button><button class="btn" data-act="bddelete">Delete</button></div>`;
+      } else h += `<span class="hint">${map.backdrops.length ? HINTS.arrange : HINTS.arrangeEmpty}</span>`;
+    } else if (tm === 'erase' || tm === 'restore') {
+      h += `<div class="grp"><span class="fld">Brush <input type="range" min="0.25" max="10" step="0.25" data-k="brush" value="${Math.min(S.brush, 10)}"><span class="num"><input type="number" min="0.1" max="200" step="0.25" data-k="brushn" value="${S.brush}" aria-label="Brush size in squares">sq</span></span>
+        <button class="btn" data-act="clearmask">Clear all erasing</button></div><span class="hint">${HINTS['m' + tm]}</span>`;
+    } else {
+    h += `<div class="grp"><button class="btn" data-act="fit">Fit to screen</button></div><span class="sep"></span>
       <div class="grp">${ck('showGrid', 'Show grid', map.showGrid)}
       <span class="fld">Square size <input type="number" min="8" max="400" data-k="grid" value="${map.grid}"> px</span>
       <span class="fld">Shift X <input type="range" min="0" max="${map.grid}" data-k="offX" value="${map.offX}"></span>
@@ -726,6 +971,7 @@ function buildBar() {
       <div class="grp"><span class="fld">Rotate <button class="btn" data-act="rotL" title="Turn 90° left">⟲ 90°</button><button class="btn" data-act="rotR" title="Turn 90° right">⟳ 90°</button>
       <input type="range" min="0" max="359" data-k="rot" value="${map.rot || 0}"><span class="num"><input type="number" min="0" max="359" step="1" data-k="rotn" value="${map.rot || 0}" aria-label="Rotation in degrees">°</span></span></div>
       <span class="hint">${HINTS.map}</span>`;
+    }
   } else if (mode === 'walls') {
     h = `${segBtns([['wall', 'Wall', 'W'], ['door', 'Door', 'D'], ['erase', 'Erase', 'E']], tools.walls)}
       ${chain ? '<button class="btn primary" data-act="finish">Finish line</button>' : ''}<span class="sep"></span>
@@ -743,7 +989,7 @@ function buildBar() {
     } else h += `<div class="grp">${ck('snapGrid', 'Snap to grid', S.snapGrid)}${ck('preview', 'Preview vision', S.preview)}</div><span class="hint">${HINTS[tools.tokens]}</span>`;
   } else {
     const open = proj && !proj.closed;
-    h = `<div class="grp"><button class="btn primary" data-act="proj">${open ? 'Projector is open — bring to front' : 'Open projector window'}</button><button class="btn" data-act="inline">Projector in this window</button></div><span class="sep"></span>
+    h = `<div class="grp"><button class="btn primary" data-act="proj">${open ? 'Projector is open — bring to front' : 'Open projector window'}</button><button class="btn" data-act="inline">Projector in this window</button>${anyAnimated() ? `<button class="btn" data-act="anim">${S.animPaused ? '▶ Play animations' : '❚❚ Pause animations'}</button>` : ''}</div><span class="sep"></span>
       <div class="grp">${ck('explored', 'Show explored areas dimly', S.explored)}<button class="btn" data-act="resetexp">Reset explored</button></div><span class="sep"></span>
       <div class="grp">${ck('projTouch', 'Touch on projector', S.projTouch)}${ck('collide', 'Walls block projector moves', S.collide)}${ck('gridProj', 'Grid on projector', S.gridProj)}</div>
       <span class="hint">${projMsg ? '<b style="color:#ffb347">' + projMsg + '</b>' : visionTokens().length ? HINTS.play : '<b>No tokens have vision yet</b>, so the projector will stay dark. Add one in Tokens.'}</span>`;
@@ -754,12 +1000,19 @@ function buildBar() {
 let editKey = null;
 $('#bar').addEventListener('click', e => {
   const tb = e.target.closest('[data-tool]');
-  if (tb) { if (mode === 'walls') { tools.walls = tb.dataset.tool; chain = null; } else tools.tokens = tb.dataset.tool; buildBar(); requestRender(); return; }
+  if (tb) { setTool(tb.dataset.tool); return; }
   const a = e.target.closest('[data-act]'); if (a) act(a.dataset.act);
 });
 $('#bar').addEventListener('input', e => {
   const k = e.target.dataset.k; if (!k) return;
   const el = e.target, val = el.type === 'checkbox' ? el.checked : el.value;
+  const sync = (key, v) => { const o = $(`[data-k=${key}]`); if (o && o !== el) o.value = v; };
+  if (k === 'brush' || k === 'brushn') { const n = parseFloat(val); if (!(n > 0)) return; S.brush = n; saveSettings(); sync(k === 'brush' ? 'brushn' : 'brush', k === 'brush' ? n : Math.min(n, 10)); requestRender(); return; }
+  if (k === 'btile' || k === 'btilen') {
+    const b = selBackdrop(), n = parseFloat(val); if (!b || !(n > 0)) return;
+    if (editKey !== k) { checkpoint(); editKey = k; }
+    b.tile = n; sync(k === 'btile' ? 'btilen' : 'btile', k === 'btile' ? n : Math.min(n, 20)); requestRender(); scheduleSave(); return;
+  }
   if (k in S) { S[k] = val; saveSettings(); if (k === 'explored') changed(); requestRender(true); return; }
   if (k === 'showGrid') { map.showGrid = val; changed(); return; }
   if (k === 'grid') { const g = +val; if (g >= 8) { map.grid = g; map.offX = Math.min(map.offX, g); map.offY = Math.min(map.offY, g); changed('walls'); } return; }
@@ -781,8 +1034,28 @@ $('#bar').addEventListener('input', e => {
 $('#bar').addEventListener('change', () => { editKey = null; });
 $('#stage').addEventListener('click', e => { const a = e.target.closest('[data-act]'); if (a) act(a.dataset.act); });
 
+const BD_ACTS = ['fill-stretch', 'fill-tile', 'bdfit', 'bdup', 'bddown', 'bdpause', 'bdreplace', 'bddelete'];
 function act(a) {
   if (a === 'load') $('#fImg').click();
+  if (a === 'addbd') $('#fBd').click();
+  if (a === 'anim') { S.animPaused = !S.animPaused; saveSettings(); buildBar(); requestRender(); }
+  if (a === 'clearmask') { if (maskUsed) { checkpoint(true); clearMask(); requestRender(); scheduleSave(); } }
+  const b = selBackdrop();
+  if (b && BD_ACTS.includes(a)) {
+    if (a === 'bdreplace') { $('#fBdR').click(); return; }
+    if (a === 'bddelete') { deleteBackdrop(); return; }
+    if (a !== 'bdpause') checkpoint();
+    if (a === 'fill-stretch') b.fill = 'stretch';
+    if (a === 'fill-tile') b.fill = 'tile';
+    if (a === 'bdfit') Object.assign(b, { x: 0, y: 0, w: map.w, h: map.h });
+    if (a === 'bdup' || a === 'bddown') {
+      const i = map.backdrops.indexOf(b), j = a === 'bdup' ? i + 1 : i - 1;
+      if (j >= 0 && j < map.backdrops.length) [map.backdrops[i], map.backdrops[j]] = [map.backdrops[j], map.backdrops[i]];
+      else { undoS.pop(); updUndo(); toast(a === 'bdup' ? 'Already the top backdrop.' : 'Already the bottom backdrop.'); }
+    }
+    if (a === 'bdpause') b.paused = !b.paused;
+    buildBar(); requestRender(); scheduleSave();
+  }
   if (a === 'fit') { fit(view); requestRender(); }
   if (a === 'rotL') setRot((map.rot || 0) - 90);
   if (a === 'rotR') setRot((map.rot || 0) + 90);
@@ -798,6 +1071,16 @@ function setRot(d, from) {
   fit(view); if (pview) fit(pview);
   requestRender(); scheduleSave();
 }
+function deleteBackdrop() {
+  if (!selBackdrop()) return; checkpoint();
+  map.backdrops = map.backdrops.filter(b => b.id !== selBd); selBd = null; buildBar(); requestRender(); scheduleSave();
+}
+function setTool(t) {
+  if (mode === 'map') { tools.map = t; if (t !== 'arrange') selBd = null; hoverP = null; }
+  else if (mode === 'walls') { tools.walls = t; chain = null; }
+  else if (mode === 'tokens') tools.tokens = t;
+  buildBar(); requestRender();
+}
 function deleteSelected() {
   if (!selId) return; checkpoint();
   map.tokens = map.tokens.filter(t => t.id !== selId); selId = null; changed(); buildBar();
@@ -806,6 +1089,7 @@ function setMode(m) {
   if (m === mode) return;
   mode = m; chain = null; hoverP = null; drag = null;
   if (m !== 'tokens') selId = null;
+  if (m !== 'map') selBd = null;
   buildBar(); requestRender(true);
 }
 document.querySelectorAll('.tab').forEach(b => b.onclick = () => setMode(b.dataset.mode));
@@ -820,59 +1104,130 @@ window.addEventListener('keydown', e => {
   if (mod && k === 's') { e.preventDefault(); saveFile(); return; }
   if (mod) return;
   if (['1', '2', '3', '4'].includes(k)) setMode(['map', 'walls', 'tokens', 'play'][+k - 1]);
-  const wt = { w: 'wall', d: 'door', e: 'erase' }[k], tt = { a: 'add', v: 'move' }[k];
-  if (mode === 'walls' && wt) { tools.walls = wt; chain = null; buildBar(); requestRender(); }
-  if (mode === 'tokens' && tt) { tools.tokens = tt; buildBar(); }
-  if (k === 'escape' || k === 'enter') { if (chain) finishChain(); else if (selId) { selId = null; buildBar(); requestRender(); } }
-  if ((k === 'delete' || k === 'backspace') && mode === 'tokens') deleteSelected();
+  const keyTools = { map: { h: 'pan', b: 'arrange', e: 'erase', r: 'restore' }, walls: { w: 'wall', d: 'door', e: 'erase' }, tokens: { a: 'add', v: 'move' } }[mode];
+  if (keyTools && keyTools[k]) setTool(keyTools[k]);
+  if (k === 'escape' || k === 'enter') {
+    if (chain) finishChain();
+    else if (selId) { selId = null; buildBar(); requestRender(); }
+    else if (selBd) { selBd = null; buildBar(); requestRender(); }
+  }
+  if (k === 'delete' || k === 'backspace') { if (mode === 'tokens') deleteSelected(); if (mode === 'map') deleteBackdrop(); }
 });
 
 // ---------- files & saving ----------
-function setImage(src, isNew) {
-  const im = new Image();
-  im.onload = () => {
-    img = im; map.image = src;
-    if (map.w !== im.naturalWidth || map.h !== im.naturalHeight) { map.w = im.naturalWidth; map.h = im.naturalHeight; }
-    resetExplored(); fit(view); if (pview) fit(pview);
-    if (isNew) { imgDirty = true; scheduleSave(); }
-    changed('walls');
-  };
-  im.onerror = () => toast('That image could not be opened.');
-  im.src = src;
+const isMedia = f => /^(image|video)\//.test(f.type);
+function setMain(id, m) {
+  const ow = map.w, oh = map.h;
+  map.main = id;
+  if (m.w !== ow || m.h !== oh) {
+    const sx = m.w / ow, sy = m.h / oh;
+    for (const b of map.backdrops) { b.x *= sx; b.y *= sy; b.w *= sx; b.h *= sy; }
+    map.w = m.w; map.h = m.h; ensureMask(); resetExplored();
+  }
+  fit(view); if (pview) fit(pview);
+  changed('walls'); buildBar();
 }
-function readFile(file) {
-  if (!file) return;
+// as: 'main' (the battle map), 'backdrop' (new piece underneath) or 'replace' (swap the selected backdrop's picture)
+async function addMedia(file, as) {
+  if (!isMedia(file)) { toast('That isn’t an image or video file.'); return; }
+  const id = 'm' + uid();
+  let m;
+  try { m = await loadMedia(id, file); } catch (e) { toast('“' + (file.name || 'That file') + '” couldn’t be opened.'); return; }
+  mediaDirty.add(id);
+  if (as === 'main') { setMain(id, m); return; }
+  if (as === 'replace') { const b = selBackdrop(); if (b) { checkpoint(); b.media = id; } }
+  else {
+    checkpoint();
+    const b = { id: uid(), media: id, x: 0, y: 0, w: map.w, h: map.h, fill: 'stretch', tile: 4, paused: false };
+    map.backdrops.push(b); selBd = b.id;
+    if (mode !== 'map') setMode('map');
+    tools.map = 'arrange';
+  }
+  changed(); buildBar();
+}
+// Dropped or pasted files: first fills an empty map slot; with the Backdrops tool on they become backdrops.
+async function routeFiles(files) {
+  for (const f of files) {
+    if (/json/.test(f.type) || /\.json$/i.test(f.name || '')) { readMapFile(f); return; }
+    if (!isMedia(f)) { toast('That isn’t an image, video or map file.'); continue; }
+    const asBackdrop = mode === 'map' && tools.map === 'arrange' && (map.main || map.backdrops.length);
+    if (asBackdrop) await addMedia(f, 'backdrop');
+    else if (!map.main) await addMedia(f, 'main');
+    else { await addMedia(f, 'main'); toast('Map replaced. To add it underneath instead, use + Backdrop or the Backdrops tool.'); }
+  }
+}
+function readMapFile(file) {
   const r = new FileReader();
-  if (file.type.startsWith('image/')) { r.onload = () => setImage(r.result, true); r.readAsDataURL(file); return; }
-  r.onload = () => {
-    try { const m = JSON.parse(r.result); if (!Array.isArray(m.walls)) throw 0; applyMap(m, true); toast('Map loaded.'); }
+  r.onload = async () => {
+    try { const m = JSON.parse(r.result); if (!Array.isArray(m.walls)) throw 0; await applyMap(m, 'file'); toast('Map loaded.'); }
     catch (e) { toast('That file is not a DungeonVeil map.'); }
   };
   r.readAsText(file);
 }
-function applyMap(m, isNew) {
-  map = Object.assign(blankMap(), m);
-  map.tokens = (map.tokens || []).map(t => Object.assign({ size: 1, radius: 12, vision: true, color: COLORS[0], label: 'Token' }, t));
+const dataToBlob = async d => (await fetch(d)).blob();
+// from: 'file' (opened or migrated: store everything), 'idb' (already stored), 'new'
+async function applyMap(o, from, getStored) {
+  const media = o.media || {};
+  if (o.image && !o.main) { const id = 'm' + uid(); media[id] = o.image; o.main = id; } // maps saved before backdrops existed
+  const nm = Object.assign(blankMap(), o); nm.v = 3;
+  delete nm.media; delete nm.mask; delete nm.image;
+  nm.backdrops = (nm.backdrops || []).map(b => Object.assign({ fill: 'stretch', tile: 4, paused: false }, b));
+  nm.tokens = (nm.tokens || []).map(t => Object.assign({ size: 1, radius: 12, vision: true, color: COLORS[0], label: 'Token' }, t));
+  for (const m of mediaStore.values()) disposeMedia(m);
+  mediaStore.clear(); mediaDirty.clear();
+  for (const id of new Set([nm.main, ...nm.backdrops.map(b => b.media)].filter(Boolean))) {
+    try {
+      let blob = media[id];
+      if (typeof blob === 'string') blob = await dataToBlob(blob);
+      else if (!blob && getStored) blob = await getStored('media:' + id);
+      if (!blob) continue;
+      await loadMedia(id, blob);
+      if (from !== 'idb') mediaDirty.add(id);
+    } catch (e) {}
+  }
+  map = nm;
+  if (!mediaStore.has(map.main)) map.main = null;
+  map.backdrops = map.backdrops.filter(b => mediaStore.has(b.media));
   $('#title').value = map.title;
-  selId = null; chain = null; undoS = []; redoS = []; updUndo();
-  img = null;
-  if (map.image) setImage(map.image, isNew); else { resetExplored(); fit(view); }
-  if (isNew) imgDirty = true;
+  selId = null; selBd = null; chain = null; undoS = []; redoS = []; updUndo();
+  ensureMask(); maskC.width = maskC.width; maskUsed = false;
+  try {
+    let mk = o.mask;
+    if (typeof mk === 'string') mk = await dataToBlob(mk);
+    else if (!mk && getStored) mk = await getStored('mask');
+    if (mk) { const bm = await createImageBitmap(mk); maskC.getContext('2d').drawImage(bm, 0, 0, maskC.width, maskC.height); maskUsed = true; }
+  } catch (e) {}
+  maskVer++; maskDirty = from !== 'idb';
+  resetExplored(); fit(view); if (pview) fit(pview);
   changed('walls'); buildBar();
 }
-$('#fImg').onchange = e => { readFile(e.target.files[0]); e.target.value = ''; };
-$('#fMap').onchange = e => { readFile(e.target.files[0]); e.target.value = ''; };
+$('#fImg').onchange = e => { const f = e.target.files[0]; if (f) addMedia(f, 'main'); e.target.value = ''; };
+$('#fBd').onchange = async e => { const fs = [...e.target.files]; e.target.value = ''; for (const f of fs) await addMedia(f, 'backdrop'); };
+$('#fBdR').onchange = e => { const f = e.target.files[0]; if (f) addMedia(f, 'replace'); e.target.value = ''; };
+$('#fMap').onchange = e => { const f = e.target.files[0]; if (f) routeFiles([f]); e.target.value = ''; };
+window.addEventListener('paste', e => {
+  if (typing(e)) return;
+  const fs = [...(e.clipboardData ? e.clipboardData.files : [])].filter(isMedia);
+  if (fs.length) { e.preventDefault(); routeFiles(fs); }
+});
 $('#open').onclick = () => $('#fMap').click();
 $('#save').onclick = () => saveFile();
 $('#new').onclick = () => {
   if (!confirm('Start a new map? Save a file first if you want to keep this one.')) return;
-  applyMap(blankMap(), true); toast('New map started.');
+  applyMap(blankMap(), 'new'); toast('New map started.');
 };
 $('#title').oninput = e => { map.title = e.target.value; scheduleSave(); };
 $('#undo').onclick = doUndo; $('#redo').onclick = doRedo;
-function saveFile() {
+async function saveFile() {
   try {
-    const blob = new Blob([JSON.stringify(map)], { type: 'application/json' });
+    $('#status').textContent = 'Preparing file…';
+    const toURL = b => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(b); });
+    const media = {};
+    for (const id of usedMediaIds()) { const m = mediaStore.get(id); if (m) media[id] = await toURL(m.blob); }
+    const out = { ...map, media, mask: maskUsed ? maskC.toDataURL('image/png') : null };
+    const blob = new Blob([JSON.stringify(out)], { type: 'application/json' });
+    $('#status').textContent = 'Saved';
+    if (blob.size > 50e6) toast(`Map file saved (${Math.round(blob.size / 1e6)} MB — videos make big files).`);
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = (map.title || 'map').replace(/[^\w\- ]+/g, '').trim() + '.dungeonveil.json';
@@ -885,10 +1240,10 @@ let dragDepth = 0;
 window.addEventListener('dragenter', e => { e.preventDefault(); dragDepth++; $('#drop').style.display = 'flex'; });
 window.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; $('#drop').style.display = 'none'; } });
 window.addEventListener('dragover', e => e.preventDefault());
-window.addEventListener('drop', e => { e.preventDefault(); dragDepth = 0; $('#drop').style.display = 'none'; readFile(e.dataTransfer.files[0]); });
+window.addEventListener('drop', e => { e.preventDefault(); dragDepth = 0; $('#drop').style.display = 'none'; routeFiles([...e.dataTransfer.files]); });
 
 // autosave to this browser (IndexedDB holds big images better than localStorage)
-let imgDirty = false, saveT = null;
+let saveT = null;
 const idb = () => new Promise((res, rej) => {
   const r = indexedDB.open('dungeonveil', 1);
   r.onupgradeneeded = () => r.result.createObjectStore('kv');
@@ -897,9 +1252,14 @@ const idb = () => new Promise((res, rej) => {
 function scheduleSave() { $('#status').textContent = 'Saving…'; clearTimeout(saveT); saveT = setTimeout(saveNow, 700); }
 async function saveNow() {
   try {
+    let maskBlob;
+    if (maskDirty) { maskBlob = maskUsed ? await new Promise(r => maskC.toBlob(r)) : null; maskDirty = false; }
     const d = await idb(), tx = d.transaction('kv', 'readwrite'), st = tx.objectStore('kv');
-    st.put(JSON.stringify({ ...map, image: null }), 'map');
-    if (imgDirty) { st.put(map.image, 'image'); imgDirty = false; }
+    st.put(JSON.stringify(map), 'map');
+    for (const id of mediaDirty) { const m = mediaStore.get(id); if (m) st.put(m.blob, 'media:' + id); }
+    mediaDirty.clear();
+    if (maskBlob !== undefined) st.put(maskBlob, 'mask');
+    st.delete('image'); // left over from older versions
     tx.oncomplete = () => { $('#status').textContent = 'Saved'; };
     tx.onerror = () => { $('#status').textContent = 'Not saved'; };
   } catch (e) { $('#status').textContent = 'Not saved'; }
@@ -910,9 +1270,19 @@ async function loadSaved() {
     const get = k => new Promise(r => { const q = d.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => r(q.result); q.onerror = () => r(null); });
     const m = await get('map');
     if (!m) return;
-    const o = JSON.parse(m); o.image = (await get('image')) || null;
-    applyMap(o, false); $('#status').textContent = 'Saved';
-  } catch (e) {}
+    const o = JSON.parse(m);
+    let from = 'idb';
+    if (!(o.v >= 3)) { const im = await get('image'); if (im) { o.image = im; from = 'file'; } } // upgrade an older save
+    await applyMap(o, from, get);
+    $('#status').textContent = 'Saved';
+    // tidy away pictures and videos the map no longer uses
+    const used = new Set([...usedMediaIds()].map(i => 'media:' + i));
+    const q = d.transaction('kv').objectStore('kv').getAllKeys();
+    q.onsuccess = () => {
+      const gone = q.result.filter(k => typeof k === 'string' && k.startsWith('media:') && !used.has(k));
+      if (gone.length) { const tx = d.transaction('kv', 'readwrite'); gone.forEach(k => tx.objectStore('kv').delete(k)); }
+    };
+  } catch (e) { console.warn('Could not load the saved map', e); }
 }
 
 // ---------- misc ----------
@@ -922,7 +1292,7 @@ const ro = new ResizeObserver(() => { sizeView(view, window); requestRender(); }
 ro.observe($('#stage'));
 window.addEventListener('beforeunload', () => { if (proj && !proj.closed) proj.close(); });
 
-updUndo(); buildBar(); sizeView(view, window); fit(view); requestRender();
+ensureMask(); updUndo(); buildBar(); sizeView(view, window); fit(view); requestRender();
 loadSaved();
 }
 </script>
