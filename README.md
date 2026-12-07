@@ -1,5 +1,7 @@
 # DungeonVeil
 
+Its all AI.  It was a thing I threw together with Claude.  I'm not trying to pretend I made this.  It was just some crap I thought was cool.
+
 A quick, free dynamic map for in-person tabletop games. Load a battle map, draw walls and doors, drop in tokens, and project a players' view where each token only sees what's in its line of sight.
 
 **Use it:** open the GitHub Pages link for this repository. Nothing to install, no account.
